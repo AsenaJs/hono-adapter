@@ -34,3 +34,30 @@ jobs:
 
       - name: Test
         run: bun test
+
+  test-hono-4:
+    name: test-hono-4
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.5.0
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Install Hono 4
+        run: bun add -d hono@4
+
+      - name: Typecheck
+        run: bun run typecheck
+
+      - name: Build
+        run: bun run build
+
+      - name: Test
+        run: bun test

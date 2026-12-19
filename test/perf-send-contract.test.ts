@@ -16,6 +16,10 @@ function referenceSend(c: Context, data: any, statusOrOptions?: any): Response {
     return c.text(data, status);
   }
 
+  if (data === undefined) {
+    return c.body(null, status, { 'Content-Type': 'application/json', ...headers });
+  }
+
   return c.json(data, status, headers);
 }
 

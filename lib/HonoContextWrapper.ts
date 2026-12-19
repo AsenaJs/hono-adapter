@@ -20,6 +20,7 @@ import type {
 import { deleteCookie, getCookie, getSignedCookie, setCookie, setSignedCookie } from 'hono/cookie'; // add delete cookie
 import { stream as honoStream, streamSSE as honoStreamSSE, streamText as honoStreamText } from 'hono/streaming';
 import type { SSEStreamingApi } from 'hono/streaming';
+import { matchedRoutes } from 'hono/route';
 import type { CookieOptions } from 'hono/utils/cookie';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import type { StreamingApi } from 'hono/utils/stream';
@@ -189,10 +190,9 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
 
   public get routePattern(): string | undefined {
     try {
-      const req = this._context.req;
-      const routes = req.matchedRoutes;
+      const routes = matchedRoutes(this._context);
 
-      for (let index = req.routeIndex; index < routes.length; index++) {
+      for (let index = this._context.req.routeIndex; index < routes.length; index++) {
         if (routeEndpointHandlers.has(routes[index].handler)) {
           return routes[index].path;
         }
@@ -350,7 +350,9 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
     const result: Record<string, string | string[]> = {};
 
     for (const [key, values] of Object.entries(queries)) {
-      result[key] = values.length === 1 ? values[0] : values;
+      if (values !== undefined) {
+        result[key] = values.length === 1 ? values[0] : values;
+      }
     }
 
     return result;
@@ -384,7 +386,10 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
       return context.text(data, status as ContentfulStatusCode);
     }
 
-    return context.json(data, status as ContentfulStatusCode, headers);
+    return context.body(JSON.stringify(data) ?? null, status as ContentfulStatusCode, {
+      'Content-Type': APPLICATION_JSON,
+      ...headers,
+    });
   }
 
   private sendText(data: string): Response {
