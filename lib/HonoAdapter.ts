@@ -1013,9 +1013,11 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       staticServeOptions.rewriteRequestPath = staticServe.rewriteRequestPath;
     }
 
-    if (staticServe.onFound) {
-      if (staticServe.onFound.override) {
-        staticServeOptions.onFound = staticServe.onFound.handler;
+    const { onFound, onNotFound } = staticServe;
+
+    if (onFound) {
+      if (onFound.override) {
+        staticServeOptions.onFound = onFound.handler;
       } else {
         staticServeOptions.onFound = async (path, c: Context) => {
           // Add cache headers and custom headers
@@ -1034,7 +1036,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           }
 
           // Call user callback
-          await staticServe.onFound.handler(path, this.getRequestWrapper(c));
+          await onFound.handler(path, this.getRequestWrapper(c));
         };
       }
     } else if (staticServe.extra?.cacheControl || staticServe.extra?.headers) {
@@ -1054,12 +1056,12 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       };
     }
 
-    if (staticServe.onNotFound) {
-      if (staticServe.onNotFound.override) {
-        staticServeOptions.onNotFound = staticServe.onNotFound.handler;
+    if (onNotFound) {
+      if (onNotFound.override) {
+        staticServeOptions.onNotFound = onNotFound.handler;
       } else {
         staticServeOptions.onNotFound = (path, c: Context) => {
-          staticServe.onNotFound.handler(path, this.getRequestWrapper(c));
+          onNotFound.handler(path, this.getRequestWrapper(c));
         };
       }
     }
@@ -1085,7 +1087,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
   private prepareStaticEndpoint(staticServe: BaseStaticServeParams, pristine = false): Handler {
     const options = this.prepareStaticServeOptions(staticServe);
     const serve = serveStatic(options);
-    const root = resolve(staticServe.root);
+    const root = resolve(staticServe.root!);
     const rootPrefix = root.endsWith(sep) ? root : root + sep;
     const continuesToHandler = staticServe.onNotFound?.override === true;
     const canFastServe = !staticServe.onFound && !staticServe.extra?.precompressed;
