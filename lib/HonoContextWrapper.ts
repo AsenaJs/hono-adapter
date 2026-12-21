@@ -27,7 +27,9 @@ import type { StreamingApi } from 'hono/utils/stream';
 import { getQueryParam } from 'hono/utils/url';
 import { bufferToFormData } from 'hono/utils/buffer';
 
-const VALIDATED_INPUT_KEY = '_asenaValidatedInput';
+export const WRAPPER_SYMBOL = Symbol('asenaHonoWrapper');
+
+const VALIDATED_INPUT_SYMBOL = Symbol('asenaValidatedInput');
 
 /** @internal Endpoint handlers the adapter registers for routes; middleware never lands here. */
 export const routeEndpointHandlers = new WeakSet<object>();
@@ -35,6 +37,14 @@ export const routeEndpointHandlers = new WeakSet<object>();
 const TEXT_PLAIN = 'text/plain; charset=UTF-8';
 
 const APPLICATION_JSON = 'application/json';
+
+const TEXT_PLAIN_HEADERS = new Headers({ 'Content-Type': TEXT_PLAIN });
+
+const JSON_HEADERS = new Headers({ 'Content-Type': APPLICATION_JSON });
+
+const JSON_CONTENT_TYPE = { 'Content-Type': APPLICATION_JSON };
+
+const APPEND_HEADER_OPTIONS = { append: true } as const;
 
 const invalidJsonBody = (error: unknown): HttpException =>
   new HttpException(400, {
@@ -97,18 +107,17 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   HonoRequest<any, any>,
   Response
 > {
-  // Kept on the Hono context so every wrapper of one request - global middleware, route
-  // context subclass, error handler - sees the same validated input.
   private get validatedInput(): ValidatedInput<I> | undefined {
-    return this._context.get(VALIDATED_INPUT_KEY as never) as ValidatedInput<I> | undefined;
+    return (this._context as unknown as Record<symbol, ValidatedInput<I> | undefined>)[VALIDATED_INPUT_SYMBOL];
   }
 
   private ensureValidatedInput(): ValidatedInput<I> {
-    let validated = this.validatedInput;
+    const bag = this._context as unknown as Record<symbol, ValidatedInput<I> | undefined>;
+    let validated = bag[VALIDATED_INPUT_SYMBOL];
 
     if (!validated) {
       validated = new ValidatedInput<I>();
-      this._context.set(VALIDATED_INPUT_KEY as never, validated as never);
+      bag[VALIDATED_INPUT_SYMBOL] = validated;
     }
 
     return validated;
@@ -137,14 +146,15 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
         return readContractForm(() => this.readCachedFormData(), this._context.req.header('content-type') ?? '');
       case 'query':
         return this.getAllQueries();
-      case 'headers':
-        return (() => {
-          const headers: Record<string, string> = {};
-          this._context.req.raw.headers.forEach((value, key) => {
-            headers[key.toLowerCase()] = value;
-          });
-          return headers;
-        })();
+      case 'headers': {
+        const headers: Record<string, string> = {};
+
+        this._context.req.raw.headers.forEach((value, key) => {
+          headers[key.toLowerCase()] = value;
+        });
+
+        return headers;
+      }
       case 'params':
         return this._context.req.param();
     }
@@ -167,17 +177,26 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
     return formData;
   }
 
-  private _context: Context;
+  declare private _context: Context;
 
-  private _server?: Server<never>;
+  declare private _server?: Server<never>;
 
-  private _requestIp?: string | null;
+  declare private _requestIp?: string | null;
 
-  private _url?: string;
+  declare private _url?: string;
 
-  public constructor(context: Context, server?: Server<never>) {
+  declare private _pristine?: boolean;
+
+  declare public _headersStaged?: boolean;
+
+  declare public _sentResponse?: Response;
+
+  public constructor(context: Context, server?: Server<never>, pristine?: boolean) {
     this._context = context;
     this._server = server;
+    if (pristine) {
+      this._pristine = true;
+    }
   }
 
   public get req(): HonoRequest<any, any> {
@@ -185,6 +204,8 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   }
 
   public get res() {
+    this._pristine = false;
+
     return this._context.res;
   }
 
@@ -315,7 +336,9 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
       return req.text().then(
         (text) => {
           try {
-            return (text.trim() === '' ? {} : JSON.parse(text)) as T;
+            const first = text.length > 0 ? text.charCodeAt(0) : 0;
+
+            return (first > 32 && first < 127 ? JSON.parse(text) : text.trim() === '' ? {} : JSON.parse(text)) as T;
           } catch (error) {
             throw invalidJsonBody(error);
           }
@@ -372,24 +395,58 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
       headers = statusOrOptions.headers;
     }
 
+    if (this._pristine && headers === undefined) {
+      if (status === 200) {
+        if (typeof data === 'string') {
+          const response = new Response(data);
+
+          response.headers.set('Content-Type', TEXT_PLAIN);
+
+          return response;
+        }
+
+        const response = new Response(JSON.stringify(data) ?? null);
+
+        response.headers.set('Content-Type', APPLICATION_JSON);
+
+        return response;
+      }
+
+      return typeof data === 'string'
+        ? new Response(data, { status, headers: TEXT_PLAIN_HEADERS })
+        : new Response(JSON.stringify(data) ?? null, { status, headers: JSON_HEADERS });
+    }
+
     const context = this._context;
 
     if (headers !== undefined) {
+      this._pristine = false;
       for (const [key, value] of Object.entries(headers)) {
         context.res.headers.append(key, value);
       }
     } else if (status === 200) {
-      return typeof data === 'string' ? this.sendText(data) : this.sendJson(data);
+      const response = typeof data === 'string' ? this.sendText(data) : this.sendJson(data);
+
+      if (this._headersStaged) {
+        this._sentResponse = response;
+      }
+
+      return response;
     }
 
-    if (typeof data === 'string') {
-      return context.text(data, status as ContentfulStatusCode);
+    const response =
+      typeof data === 'string'
+        ? context.text(data, status as ContentfulStatusCode)
+        : context.body(JSON.stringify(data) ?? null, status as ContentfulStatusCode, {
+            'Content-Type': APPLICATION_JSON,
+            ...headers,
+          });
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
     }
 
-    return context.body(JSON.stringify(data) ?? null, status as ContentfulStatusCode, {
-      'Content-Type': APPLICATION_JSON,
-      ...headers,
-    });
+    return response;
   }
 
   private sendText(data: string): Response {
@@ -406,6 +463,11 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
 
   private sendJson(data: unknown): Response {
     const body = JSON.stringify(data);
+
+    if (this._headersStaged) {
+      return this._context.body(body ?? null, 200, JSON_CONTENT_TYPE);
+    }
+
     const response = this._context.text(body);
 
     if (response.headers.get('content-type') === null) {
@@ -414,7 +476,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
       return response;
     }
 
-    return this._context.body(body, 200, { 'Content-Type': APPLICATION_JSON });
+    return this._context.body(body ?? null, 200, JSON_CONTENT_TYPE);
   }
 
   public async getCookie(name: string, secret?: string | BufferSource): Promise<string | false> {
@@ -422,6 +484,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   }
 
   public async setCookie(name: string, value: string, options?: CookieExtra<CookieOptions>) {
+    this._pristine = false;
     const { secret, extraOptions } = options ?? {
       secret: undefined,
       extraOptions: undefined,
@@ -433,6 +496,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   }
 
   public async deleteCookie(name: string, options?: CookieExtra<CookieOptions>) {
+    this._pristine = false;
     const { extraOptions } = options ?? {
       secret: undefined,
       extraOptions: undefined,
@@ -460,18 +524,29 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
    * existing values (`Vary`, `Link`, …) use {@link appendResponseHeader}.
    */
   public setResponseHeader(key: string, value: string): void {
-    this._context.res.headers.set(key, value);
+    this._pristine = false;
+    this._headersStaged = true;
+    this._context.header(key, value);
   }
 
   /**
    * Appends the value, keeping any value(s) already set for the header.
    */
   public appendResponseHeader(key: string, value: string): void {
-    this._context.res.headers.append(key, value);
+    this._pristine = false;
+    this._headersStaged = true;
+    this._context.header(key, value, APPEND_HEADER_OPTIONS);
   }
 
   public redirect(url: string) {
-    return this._context.redirect(url);
+    this._pristine = false;
+    const response = this._context.redirect(url);
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
+    }
+
+    return response;
   }
 
   public getValue<K extends keyof AsenaVariables>(key: K): AsenaVariables[K];
@@ -496,25 +571,39 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   }
 
   public html(data: string, statusOrOptions?: SendOptions | number) {
+    this._pristine = false;
     const { headers = {}, status = 200 } =
       typeof statusOrOptions === 'number' ? { status: statusOrOptions } : statusOrOptions || {};
 
     if (typeof data === 'string') {
-      return this._context.html(data, status as ContentfulStatusCode, headers);
+      const response = this._context.html(data, status as ContentfulStatusCode, headers);
+
+      if (this._headersStaged) {
+        this._sentResponse = response;
+      }
+
+      return response;
     }
 
     Object.entries(headers).forEach(([key, value]) => {
       this._context.res.headers.append(key, value);
     });
 
-    return this._context.html(data, status as ContentfulStatusCode, headers);
+    const response = this._context.html(data, status as ContentfulStatusCode, headers);
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
+    }
+
+    return response;
   }
 
   public stream(
     cb: (stream: AsenaStreamWriter) => Promise<void>,
     onError?: (error: Error, stream: AsenaStreamWriter) => Promise<void>,
   ): Response {
-    return honoStream(
+    this._pristine = false;
+    const response = honoStream(
       this._context,
       async (honoStream) => {
         await cb(this.wrapStreamingApi(honoStream));
@@ -525,14 +614,21 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
           }
         : undefined,
     );
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
+    }
+
+    return response;
   }
 
   public streamSSE(
     cb: (stream: AsenaSSEStreamWriter) => Promise<void>,
     onError?: (error: Error, stream: AsenaSSEStreamWriter) => Promise<void>,
   ): Response {
+    this._pristine = false;
     // Hono's helper writes its own `event: error` frame after onError, so the callback runs here instead.
-    return honoStreamSSE(this._context, async (honoStream) => {
+    const response = honoStreamSSE(this._context, async (honoStream) => {
       const writer = this.wrapSSEStreamingApi(honoStream);
 
       try {
@@ -545,13 +641,20 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
         await onError(error, writer);
       }
     });
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
+    }
+
+    return response;
   }
 
   public streamText(
     cb: (stream: AsenaStreamWriter) => Promise<void>,
     onError?: (error: Error, stream: AsenaStreamWriter) => Promise<void>,
   ): Response {
-    return honoStreamText(
+    this._pristine = false;
+    const response = honoStreamText(
       this._context,
       async (honoStream) => {
         await cb(this.wrapStreamingApi(honoStream));
@@ -562,6 +665,12 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
           }
         : undefined,
     );
+
+    if (this._headersStaged) {
+      this._sentResponse = response;
+    }
+
+    return response;
   }
 
   private wrapStreamingApi(honoStream: StreamingApi): AsenaStreamWriter {
@@ -617,11 +726,16 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   }
 
   public get context(): Context {
+    this._pristine = false;
+
     return this._context;
   }
 
   public set context(value: Context) {
     this._context = value;
     this._url = undefined;
+    this._pristine = false;
+    this._headersStaged = undefined;
+    this._sentResponse = undefined;
   }
 }

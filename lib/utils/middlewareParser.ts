@@ -1,6 +1,6 @@
 import type { Server } from 'bun';
 import type { Context, MiddlewareHandler, Next } from 'hono';
-import { HonoContextWrapper } from '../HonoContextWrapper';
+import { HonoContextWrapper, WRAPPER_SYMBOL } from '../HonoContextWrapper';
 import { createFactory } from 'hono/factory';
 import type { Context as HonoAdapterContext } from '../defaults';
 import type { BaseMiddleware } from '@asenajs/asena/adapter';
@@ -36,6 +36,8 @@ export const middlewareParser = (
         context.set('_asenaContextWrapper', wrapper);
       }
 
+      (context as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
+
       try {
         // Call middleware handler
         const result = await middleware.handle(wrapper, next);
@@ -43,6 +45,10 @@ export const middlewareParser = (
         // If middleware returns false, stop the pipeline and return 403
         // (consistent with Ergenecore adapter behavior)
         if (result === false) {
+          if (wrapper._headersStaged) {
+            void context.res;
+          }
+
           context.res = new Response('Forbidden', { status: 403 });
 
           return;
@@ -52,6 +58,10 @@ export const middlewareParser = (
         // Raw Response return may not propagate through factory.createMiddleware,
         // so we set c.res directly to ensure Hono uses this response.
         if (result instanceof Response) {
+          if (wrapper._headersStaged && result !== wrapper._sentResponse) {
+            void context.res;
+          }
+
           context.res = new Response(result.body, {
             status: result.status,
             headers: result.headers,
