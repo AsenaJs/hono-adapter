@@ -44,7 +44,9 @@ import type { Context as HonoAdapterContext } from './defaults/Context';
 import { HttpMethod } from '@asenajs/asena/web-types';
 import { HonoWebsocketAdapter } from './HonoWebsocketAdapter';
 import type { WebSocketData } from '@asenajs/asena/web-socket';
+import { getMimeType } from 'hono/utils/mime';
 import { serveStatic } from './utils/serveStatic';
+import { StaticFileReader, statPath } from './utils/staticFileReader';
 
 const JSON_HEADERS = new Headers({ 'Content-Type': 'application/json' });
 const NOT_FOUND_BODY = JSON.stringify({ error: 'Not Found' });
@@ -55,6 +57,9 @@ const FORBIDDEN_INIT: ResponseInit = { status: 403 };
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
 const JSON_MEDIA_TYPE_RE = /^application\/([\w.-]+\+)?json$/i;
 const QUOTED_STR_RE = /"(?:[^"\\]|\\.)*"/g;
+const STATIC_BAD_PATH_RE = /(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/;
+const STATIC_BAD_REWRITTEN_RE = /(?:^|\/)\.\.(?:$|\/)|\\/;
+const STATIC_HEADER_CACHE_MAX = 256;
 
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   typeof (value as { then?: unknown } | null | undefined)?.then === 'function';
@@ -149,6 +154,8 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
 
   private answeredByValidator?: WeakMap<Request, HonoDevtoolsStep>;
 
+  private readonly staticFileReader = new StaticFileReader();
+
   /**
    * Normalizes a route path for Hono compatibility.
    * Strips trailing slash (except root '/') because Hono's strict:false
@@ -184,6 +191,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
         await this.server.stop(closeActiveConnections);
       }
     } finally {
+      this.staticFileReader.close();
       // Cast because `AsenaWebsocketAdapter` does not declare `shutdown()` - the constructor only
       // ever accepts a HonoWebsocketAdapter, so the narrowing is the one the public API already
       // guarantees.
@@ -1187,12 +1195,58 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
    * instead of falling through to a later endpoint, unless an `@Override` onNotFound hook hands it
    * to the route handler.
    */
-  private prepareStaticEndpoint(staticServe: BaseStaticServeParams): MiddlewareHandler {
+  private prepareStaticEndpoint(staticServe: BaseStaticServeParams, pristine = false): Handler {
     const options = this.prepareStaticServeOptions(staticServe);
     const serve = serveStatic(options);
     const root = resolve(staticServe.root);
     const rootPrefix = root.endsWith(sep) ? root : root + sep;
     const continuesToHandler = staticServe.onNotFound?.override === true;
+    const canFastServe = !staticServe.onFound && !staticServe.extra?.precompressed;
+    const extra = staticServe.extra as StaticServeExtras | undefined;
+    const hasCustomHeaders = Boolean(extra?.cacheControl || extra?.headers);
+    const customCacheControl = extra?.cacheControl ?? 'public, max-age=31536000';
+    const extraHeaderEntries = extra?.headers ? Object.entries(extra.headers) : undefined;
+    const customMimes = extra?.mimes;
+    const rewrite = typeof staticServe.rewriteRequestPath === 'function' ? staticServe.rewriteRequestPath : undefined;
+    const rawRoot = staticServe.root ?? './';
+    const cachedInits = new Map<string, { mime: string; init: ResponseInit }>();
+
+    const getCachedMeta = (filePath: string): { mime: string; init: ResponseInit } => {
+      let meta = cachedInits.get(filePath);
+
+      if (meta === undefined) {
+        const mime =
+          (customMimes && getMimeType(filePath, customMimes)) || getMimeType(filePath) || 'application/octet-stream';
+        const headers = new Headers();
+
+        headers.set('Content-Type', mime);
+
+        if (hasCustomHeaders) {
+          headers.set('Cache-Control', customCacheControl);
+
+          if (extraHeaderEntries) {
+            for (const [k, v] of extraHeaderEntries) {
+              headers.set(k, v);
+            }
+          }
+        }
+
+        meta = { mime, init: { status: 200, headers } };
+
+        if (cachedInits.size >= STATIC_HEADER_CACHE_MAX) {
+          const oldestKey = cachedInits.keys().next().value;
+
+          if (oldestKey !== undefined) {
+            cachedInits.delete(oldestKey);
+          }
+        }
+
+        cachedInits.set(filePath, meta);
+      }
+
+      return meta;
+    };
+
     const ownMiss = async (run: MiddlewareHandler, context: Context, next: Next) => {
       const response = await run(context, continuesToHandler ? next : () => Promise.resolve());
 
@@ -1201,11 +1255,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       return context.notFound();
     };
 
-    return guardThrows(async (context, next) => {
-      const requestPath = context.req.path;
-
-      if (!requestPath.includes('%')) return ownMiss(serve, context, next);
-
+    const handlePercentPath = async (requestPath: string, context: Context, next: Next) => {
       let decoded: string;
 
       try {
@@ -1214,7 +1264,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
         throw new HttpException(400, { error: 'Bad Request' });
       }
 
-      const rewritten = staticServe.rewriteRequestPath ? staticServe.rewriteRequestPath(decoded) : decoded;
+      const rewritten = rewrite ? rewrite(decoded) : decoded;
       const resolved = resolve(join(root, rewritten));
 
       if (resolved !== root && !resolved.startsWith(rootPrefix)) {
@@ -1224,6 +1274,81 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       }
 
       return ownMiss(serveStatic({ ...options, path: rewritten }), context, next);
+    };
+
+    return guardThrows((context: Context, next: Next) => {
+      const requestPath = context.req.path;
+
+      if (requestPath.includes('%')) {
+        return handlePercentPath(requestPath, context, next);
+      }
+
+      if (canFastServe && !context.finalized) {
+        const method = context.req.method;
+
+        if (method === 'GET' || method === 'HEAD') {
+          if (STATIC_BAD_PATH_RE.test(requestPath)) {
+            return ownMiss(serve, context, next);
+          }
+
+          const filename = rewrite ? rewrite(requestPath) : requestPath;
+
+          if (rewrite && STATIC_BAD_REWRITTEN_RE.test(filename)) {
+            return (async () => {
+              await options.onNotFound?.(requestPath, context);
+              if (continuesToHandler) {
+                return next();
+              }
+
+              return context.notFound();
+            })();
+          }
+
+          let filePath = join(rawRoot, filename);
+          let stats = statPath(filePath);
+
+          if (stats?.isDirectory()) {
+            filePath = join(filePath, 'index.html');
+            stats = statPath(filePath);
+          }
+
+          if (stats?.isFile()) {
+            if (!context.req.raw.headers.has('range')) {
+              const bytes = this.staticFileReader.read(filePath, stats);
+
+              if (bytes !== undefined) {
+                const meta = getCachedMeta(filePath);
+
+                if (pristine) {
+                  return new Response(bytes, meta.init);
+                }
+
+                context.header('Content-Type', meta.mime);
+
+                if (hasCustomHeaders) {
+                  context.header('Cache-Control', customCacheControl);
+
+                  if (extraHeaderEntries) {
+                    for (const [k, v] of extraHeaderEntries) {
+                      context.header(k, v);
+                    }
+                  }
+                }
+
+                return context.body(bytes);
+              }
+            }
+
+            return ownMiss(serveStatic({ ...options, path: filename }), context, next);
+          }
+
+          this.staticFileReader.release(filePath);
+
+          return ownMiss(serveStatic({ ...options, path: filename }), context, next);
+        }
+      }
+
+      return ownMiss(serve, context, next);
     });
   }
 
@@ -1743,9 +1868,9 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
 
     const allMiddlewares = [...routeWrapper, ...preparedMiddlewares, ...validators, ...contractValidator];
 
-    const isPristine = this.canUsePristineRoutes && allMiddlewares.length === 0 && !route.staticServe;
+    const isPristine = this.canUsePristineRoutes && allMiddlewares.length === 0;
     const endpoint = route.staticServe
-      ? this.prepareStaticEndpoint(route.staticServe)
+      ? this.prepareStaticEndpoint(route.staticServe, isPristine)
       : this.prepareHandler(route.handler, isPristine);
 
     routeEndpointHandlers.add(endpoint);
