@@ -44,6 +44,7 @@ import type { Context as HonoAdapterContext } from './defaults/Context';
 import { HttpMethod } from '@asenajs/asena/web-types';
 import { HonoWebsocketAdapter } from './HonoWebsocketAdapter';
 import type { WebSocketData } from '@asenajs/asena/web-socket';
+import { matchedRoutes } from 'hono/route';
 import { getMimeType } from 'hono/utils/mime';
 import { serveStatic } from './utils/serveStatic';
 import { StaticFileReader, statPath } from './utils/staticFileReader';
@@ -55,11 +56,15 @@ const INTERNAL_SERVER_ERROR_BODY = JSON.stringify({ error: 'Internal Server Erro
 const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
 const FORBIDDEN_INIT: ResponseInit = { status: 403 };
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
-const JSON_MEDIA_TYPE_RE = /^application\/([\w.-]+\+)?json$/i;
-const QUOTED_STR_RE = /"(?:[^"\\]|\\.)*"/g;
+const PLAIN_JSON_TYPES = new Set([
+  'application/json',
+  'application/json; charset=utf-8',
+  'application/json;charset=utf-8',
+]);
 const STATIC_BAD_PATH_RE = /(?:^|[/\\])\.{1,2}(?:$|[/\\])|[/\\]{2,}|\\/;
 const STATIC_BAD_REWRITTEN_RE = /(?:^|\/)\.\.(?:$|\/)|\\/;
 const STATIC_HEADER_CACHE_MAX = 256;
+const STATIC_INLINE_TYPE_RE = /^(?:(?:text|image|audio|video|font)\/|application\/(?:json|wasm)(?:;|$))/i;
 
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   typeof (value as { then?: unknown } | null | undefined)?.then === 'function';
@@ -410,10 +415,6 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     // during APPLICATION_SETUP, before start().
     if (!this.hasNotFoundHandler) {
       this.app.notFound((context) => {
-        if (this.getExistingWrapper(context)?._headersStaged) {
-          void context.res;
-        }
-
         return this.defaultNotFoundResponse(context.req.path, context.req.method);
       });
     }
@@ -425,10 +426,6 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     if (!this.hasErrorHandler) {
       this.app.onError((error, context) => {
         const response = this.withRequestCookies(this.defaultErrorResponse(unwrapThrown(error), context), context);
-
-        if (this.getExistingWrapper(context)?._headersStaged) {
-          void context.res;
-        }
 
         return response;
       });
@@ -545,20 +542,12 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
         });
 
         if (response instanceof Response) {
-          if (wrapper._headersStaged && response !== wrapper._sentResponse) {
-            void context.res;
-          }
-
           return response;
         }
       } catch (error) {
         // onNotFound must not be able to take the server down, and it is deliberately NOT
         // routed to onError - that hook is for errors the application threw itself.
         this.logger.error('onNotFound threw an error, using the default response:', error);
-      }
-
-      if (wrapper._headersStaged) {
-        void context.res;
       }
 
       return this.defaultNotFoundResponse(context.req.path, context.req.method);
@@ -626,10 +615,6 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
         if (customResponse instanceof Response) {
           const response = this.withRequestCookies(customResponse, context);
 
-          if (wrapper._headersStaged && customResponse !== wrapper._sentResponse) {
-            void context.res;
-          }
-
           return response;
         }
       } catch (handlerError) {
@@ -639,10 +624,6 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       }
 
       const response = this.withRequestCookies(this.defaultErrorResponse(error, context), context);
-
-      if (wrapper._headersStaged) {
-        void context.res;
-      }
 
       return response;
     });
@@ -805,28 +786,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
       return guardThrows((c: Context) => handler(new HonoContextWrapper(c, this.server, true)));
     }
 
-    return guardThrows((c: Context) => {
-      const wrapper = this.getRequestWrapper(c);
-      const result = handler(wrapper);
-
-      if (wrapper._headersStaged) {
-        if (result instanceof Promise) {
-          return result.then((res) => {
-            if (res instanceof Response && res !== wrapper._sentResponse) {
-              void c.res;
-            }
-
-            return res;
-          });
-        }
-
-        if (result instanceof Response && result !== wrapper._sentResponse) {
-          void c.res;
-        }
-      }
-
-      return result;
-    });
+    return guardThrows((c: Context) => handler(this.getRequestWrapper(c)));
   }
 
   private getExistingWrapper(context: Context): HonoContextWrapper | undefined {
@@ -850,6 +810,70 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     return context.res;
   }
 
+  private bindRouteWrapper(
+    c: Context,
+    contextClass: HonoRouteParams['contextClass'],
+    hasGlobal: boolean,
+  ): HonoContextWrapper {
+    let wrapper: HonoContextWrapper;
+
+    if (contextClass) {
+      wrapper = new contextClass(c, this.server) as HonoContextWrapper;
+
+      if (hasGlobal) {
+        c.set('_asenaContextWrapper', wrapper);
+      }
+    } else {
+      wrapper = hasGlobal ? this.getRequestWrapper(c) : new HonoContextWrapper(c, this.server);
+    }
+
+    (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
+
+    return wrapper;
+  }
+
+  /** Assigns a handler's result to `c.res` the way Hono's `compose` does, whatever its type. */
+  private commitResult(c: Context, result: unknown): void {
+    if (!result || c.finalized) return;
+
+    c.res = result as Response;
+  }
+
+  /** The committed response. `undefined` lets an enclosing Hono `compose` report the missing one. */
+  private committedResponse(c: Context): Response | undefined {
+    if (c.finalized) return c.res;
+
+    if (matchedRoutes(c).length > 1) return undefined;
+
+    throw new Error('Context is not finalized. Did you forget to return a Response object or `await next()`?');
+  }
+
+  private runComposedHandler(
+    c: Context,
+    wrapper: HonoContextWrapper,
+    routeHandler: HonoHandler,
+  ): Promise<void> | undefined {
+    try {
+      const result: unknown = routeHandler(wrapper);
+
+      if (!isThenable(result)) {
+        this.commitResult(c, result);
+
+        return undefined;
+      }
+
+      return (result instanceof Promise ? result : Promise.resolve(result))
+        .then((resolved) => this.commitResult(c, resolved))
+        .catch(async (error) => {
+          await this.handleDownstreamError(c, error);
+        });
+    } catch (error) {
+      return this.handleDownstreamError(c, error).then(() => {
+        return;
+      });
+    }
+  }
+
   private createSingleMiddlewareEndpoint(
     mw: BaseMiddleware<HonoAdapterContext>,
     routeHandler: HonoHandler,
@@ -857,88 +881,29 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     hasGlobal: boolean,
   ): Handler {
     return guardThrows((c: Context) => {
-      let wrapper: HonoContextWrapper;
-
-      if (contextClass) {
-        wrapper = new contextClass(c, this.server) as HonoContextWrapper;
-        (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
-        if (hasGlobal) {
-          c.set('_asenaContextWrapper', wrapper);
-        }
-      } else {
-        wrapper = hasGlobal ? this.getRequestWrapper(c) : new HonoContextWrapper(c, this.server);
-        (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
-      }
-
+      const wrapper = this.bindRouteWrapper(c, contextClass, hasGlobal);
       let calledNext = false;
       let downstreamPending: Promise<void> | undefined;
 
       const next = (): Promise<void> => {
         if (calledNext) {
-          throw new Error('next() called multiple times');
+          return Promise.reject(new Error('next() called multiple times'));
         }
 
         calledNext = true;
+        downstreamPending = this.runComposedHandler(c, wrapper, routeHandler);
 
-        try {
-          const res: unknown = routeHandler(wrapper);
-
-          if (res instanceof Response) {
-            if (wrapper._headersStaged && res !== wrapper._sentResponse) {
-              void c.res;
-            }
-
-            c.res = res;
-
-            return RESOLVED_VOID;
-          }
-
-          if (isThenable(res)) {
-            downstreamPending = (res instanceof Promise ? res : Promise.resolve(res)).then(
-              (resolved) => {
-                if (resolved instanceof Response) {
-                  if (wrapper._headersStaged && resolved !== wrapper._sentResponse) {
-                    void c.res;
-                  }
-
-                  c.res = resolved;
-                }
-              },
-              (err) =>
-                this.handleDownstreamError(c, err).then(() => {
-                  return;
-                }),
-            );
-
-            return downstreamPending;
-          }
-
-          return RESOLVED_VOID;
-        } catch (err) {
-          downstreamPending = this.handleDownstreamError(c, err).then(() => {
-            return;
-          });
-
-          return downstreamPending;
-        }
+        return downstreamPending ?? RESOLVED_VOID;
       };
 
-      const finish = (result: unknown): Response | Promise<Response> => {
+      const finish = (result: unknown): Response | undefined | Promise<Response | undefined> => {
         if (result === false) {
-          if (wrapper._headersStaged) {
-            void c.res;
-          }
-
           c.res = new Response('Forbidden', FORBIDDEN_INIT);
 
           return c.res;
         }
 
         if (result instanceof Response) {
-          if (wrapper._headersStaged && result !== wrapper._sentResponse) {
-            void c.res;
-          }
-
           c.res = new Response(result.body, {
             status: result.status,
             headers: result.headers,
@@ -948,32 +913,28 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
         }
 
         if (downstreamPending && !c.finalized) {
-          return downstreamPending.then(() => {
-            if (!c.finalized) {
-              throw new Error(
-                'Context is not finalized. Did you forget to return a Response object or `await next()`?',
-              );
-            }
-
-            return c.res;
-          });
+          return downstreamPending.then(() => this.committedResponse(c));
         }
 
-        if (!c.finalized) {
-          throw new Error('Context is not finalized. Did you forget to return a Response object or `await next()`?');
-        }
-
-        return c.res;
+        return this.committedResponse(c);
       };
 
-      const result: unknown = mw.handle(wrapper, next);
+      let result: unknown;
+
+      try {
+        result = mw.handle(wrapper, next);
+      } catch (error) {
+        return this.handleDownstreamError(c, error);
+      }
 
       if (isThenable(result)) {
-        return (result instanceof Promise ? result : Promise.resolve(result)).then(finish);
+        return (result instanceof Promise ? result : Promise.resolve(result)).then(finish, (error) =>
+          this.handleDownstreamError(c, error),
+        );
       }
 
       return finish(result);
-    });
+    }) as Handler;
   }
 
   private createContractOnlyEndpoint(
@@ -983,41 +944,17 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     hasGlobal: boolean,
   ): Handler {
     return guardThrows((c: Context) => {
-      let wrapper: HonoContextWrapper;
+      const wrapper = this.bindRouteWrapper(c, contextClass, hasGlobal);
 
-      if (contextClass) {
-        wrapper = new contextClass(c, this.server) as HonoContextWrapper;
-        (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
-        if (hasGlobal) {
-          c.set('_asenaContextWrapper', wrapper);
-        }
-      } else {
-        wrapper = hasGlobal ? this.getRequestWrapper(c) : new HonoContextWrapper(c, this.server);
-        (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
-      }
+      return validateContract(wrapper).then(
+        () => {
+          const pending = this.runComposedHandler(c, wrapper, routeHandler);
 
-      return validateContract(wrapper).then(() => {
-        const res = routeHandler(wrapper);
-
-        if (wrapper._headersStaged) {
-          if (isThenable(res)) {
-            return (res instanceof Promise ? res : Promise.resolve(res)).then((resolved) => {
-              if (resolved instanceof Response && resolved !== wrapper._sentResponse) {
-                void c.res;
-              }
-
-              return resolved;
-            });
-          }
-
-          if (res instanceof Response && res !== wrapper._sentResponse) {
-            void c.res;
-          }
-        }
-
-        return res;
-      });
-    });
+          return pending ? pending.then(() => this.committedResponse(c)) : this.committedResponse(c);
+        },
+        (error) => this.handleDownstreamError(c, error),
+      );
+    }) as Handler;
   }
 
   private createSingleValidatorEndpoint(
@@ -1027,81 +964,31 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     hasGlobal: boolean,
   ): Handler {
     return guardThrows((c: Context) => {
-      let wrapper: HonoContextWrapper | undefined;
-
-      if (contextClass) {
-        wrapper = new contextClass(c, this.server) as HonoContextWrapper;
-        (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
-        if (hasGlobal) {
-          c.set('_asenaContextWrapper', wrapper);
-        }
-      }
+      const wrapper = contextClass ? this.bindRouteWrapper(c, contextClass, hasGlobal) : undefined;
 
       const runEndpoint = (): Promise<void> => {
-        const currentWrapper =
-          wrapper ?? (hasGlobal ? this.getRequestWrapper(c) : new HonoContextWrapper(c, this.server));
+        const pending = this.runComposedHandler(
+          c,
+          wrapper ?? this.bindRouteWrapper(c, undefined, hasGlobal),
+          routeHandler,
+        );
 
-        if (!wrapper) {
-          (c as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = currentWrapper;
-        }
+        if (!pending && c.finalized) return RESOLVED_VOID;
 
-        try {
-          const res: unknown = routeHandler(currentWrapper);
-
-          if (res instanceof Response) {
-            if (currentWrapper._headersStaged && res !== currentWrapper._sentResponse) {
-              void c.res;
-            }
-
-            c.res = res;
-
-            return RESOLVED_VOID;
-          }
-
-          if (isThenable(res)) {
-            return (res instanceof Promise ? res : Promise.resolve(res)).then(
-              (resolved) => {
-                if (resolved instanceof Response) {
-                  if (currentWrapper._headersStaged && resolved !== currentWrapper._sentResponse) {
-                    void c.res;
-                  }
-
-                  c.res = resolved;
-                }
-              },
-              (err) =>
-                this.handleDownstreamError(c, err).then(() => {
-                  return;
-                }),
-            );
-          }
-
-          return RESOLVED_VOID;
-        } catch (err) {
-          return this.handleDownstreamError(c, err).then(() => {
-            return;
-          });
-        }
+        return Promise.resolve(pending).then(() => c) as unknown as Promise<void>;
       };
 
-      const result = validator(c, runEndpoint);
-
-      if (result instanceof Response) {
-        return result;
-      }
-
-      if (isThenable(result)) {
-        return (result instanceof Promise ? result : Promise.resolve(result)).then((resolved) => {
-          if (resolved instanceof Response) {
-            return resolved;
+      return Promise.resolve(validator(c, runEndpoint)).then(
+        (result) => {
+          if (result && !c.finalized) {
+            c.res = result;
           }
 
-          return c.finalized ? c.res : undefined;
-        });
-      }
-
-      return c.finalized ? c.res : undefined;
-    });
+          return this.committedResponse(c);
+        },
+        (error) => this.handleDownstreamError(c, error),
+      );
+    }) as Handler;
   }
 
   /**
@@ -1209,9 +1096,9 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     const customMimes = extra?.mimes;
     const rewrite = typeof staticServe.rewriteRequestPath === 'function' ? staticServe.rewriteRequestPath : undefined;
     const rawRoot = staticServe.root ?? './';
-    const cachedInits = new Map<string, { mime: string; init: ResponseInit }>();
+    const cachedInits = new Map<string, { mime: string; init: ResponseInit; inline: boolean }>();
 
-    const getCachedMeta = (filePath: string): { mime: string; init: ResponseInit } => {
+    const getCachedMeta = (filePath: string): { mime: string; init: ResponseInit; inline: boolean } => {
       let meta = cachedInits.get(filePath);
 
       if (meta === undefined) {
@@ -1231,7 +1118,11 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           }
         }
 
-        meta = { mime, init: { status: 200, headers } };
+        meta = {
+          mime,
+          init: { status: 200, headers },
+          inline: STATIC_INLINE_TYPE_RE.test(headers.get('Content-Type') ?? mime),
+        };
 
         if (cachedInits.size >= STATIC_HEADER_CACHE_MAX) {
           const oldestKey = cachedInits.keys().next().value;
@@ -1314,11 +1205,10 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
 
           if (stats?.isFile()) {
             if (!context.req.raw.headers.has('range')) {
-              const bytes = this.staticFileReader.read(filePath, stats);
+              const meta = getCachedMeta(filePath);
+              const bytes = meta.inline ? this.staticFileReader.read(filePath, stats) : undefined;
 
               if (bytes !== undefined) {
-                const meta = getCachedMeta(filePath);
-
                 if (pristine) {
                   return new Response(bytes, meta.init);
                 }
@@ -1456,38 +1346,28 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
 
     if (!hook) {
       const target = key as keyof ValidationTargets;
+      const delegated: MiddlewareHandler = zValidator(target, schema, undefined, {
+        validationFunction: async (t, value) => {
+          const result = await t.safeParseAsync(value);
+
+          return result.success ? result : this.handleValidationFailure(result.error, key);
+        },
+      });
 
       if (target === 'json') {
         return async (c, next) => {
           const contentType = c.req.raw.headers.get('content-type');
+
+          if (contentType === null || !PLAIN_JSON_TYPES.has(contentType)) {
+            return delegated(c, next);
+          }
+
           let value: unknown;
 
-          if (
-            contentType === 'application/json' ||
-            contentType === 'application/json; charset=utf-8' ||
-            contentType === 'application/json;charset=utf-8'
-          ) {
-            try {
-              value = await c.req.json();
-            } catch {
-              throw new HTTPException(400, { message: 'Malformed JSON in request body' });
-            }
-          } else {
-            if (contentType?.replace(QUOTED_STR_RE, '').includes(',')) {
-              throw new HTTPException(400, { message: 'Invalid Content-Type' });
-            }
-
-            const mediaType = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
-
-            if (!JSON_MEDIA_TYPE_RE.test(mediaType)) {
-              value = {};
-            } else {
-              try {
-                value = await c.req.json();
-              } catch {
-                throw new HTTPException(400, { message: 'Malformed JSON in request body' });
-              }
-            }
+          try {
+            value = await c.req.json();
+          } catch {
+            throw new HTTPException(400, { message: 'Malformed JSON in request body' });
           }
 
           const result = await schema.safeParseAsync(value);
@@ -1500,7 +1380,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           const nextResult = next();
 
           if (nextResult !== RESOLVED_VOID) {
-            await nextResult;
+            return await nextResult;
           }
         };
       }
@@ -1528,7 +1408,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           const nextResult = next();
 
           if (nextResult !== RESOLVED_VOID) {
-            await nextResult;
+            return await nextResult;
           }
         };
       }
@@ -1545,7 +1425,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           const nextResult = next();
 
           if (nextResult !== RESOLVED_VOID) {
-            await nextResult;
+            return await nextResult;
           }
         };
       }
@@ -1582,18 +1462,12 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
           const nextResult = next();
 
           if (nextResult !== RESOLVED_VOID) {
-            await nextResult;
+            return await nextResult;
           }
         };
       }
 
-      return zValidator(target, schema, undefined, {
-        validationFunction: async (t, value) => {
-          const result = await t.safeParseAsync(value);
-
-          return result.success ? result : this.handleValidationFailure(result.error, key);
-        },
-      });
+      return delegated;
     }
 
     return zValidator(key as keyof ValidationTargets, schema, async (result, context) => {

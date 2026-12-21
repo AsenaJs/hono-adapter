@@ -45,10 +45,6 @@ export const middlewareParser = (
         // If middleware returns false, stop the pipeline and return 403
         // (consistent with Ergenecore adapter behavior)
         if (result === false) {
-          if (wrapper._headersStaged) {
-            void context.res;
-          }
-
           context.res = new Response('Forbidden', { status: 403 });
 
           return;
@@ -58,10 +54,6 @@ export const middlewareParser = (
         // Raw Response return may not propagate through factory.createMiddleware,
         // so we set c.res directly to ensure Hono uses this response.
         if (result instanceof Response) {
-          if (wrapper._headersStaged && result !== wrapper._sentResponse) {
-            void context.res;
-          }
-
           context.res = new Response(result.body, {
             status: result.status,
             headers: result.headers,

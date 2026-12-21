@@ -44,8 +44,6 @@ const JSON_HEADERS = new Headers({ 'Content-Type': APPLICATION_JSON });
 
 const JSON_CONTENT_TYPE = { 'Content-Type': APPLICATION_JSON };
 
-const APPEND_HEADER_OPTIONS = { append: true } as const;
-
 const invalidJsonBody = (error: unknown): HttpException =>
   new HttpException(400, {
     error: 'Invalid JSON in request body',
@@ -187,9 +185,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
 
   declare private _pristine?: boolean;
 
-  declare public _headersStaged?: boolean;
-
-  declare public _sentResponse?: Response;
+  declare private _headersStaged?: boolean;
 
   public constructor(context: Context, server?: Server<never>, pristine?: boolean) {
     this._context = context;
@@ -425,28 +421,17 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
         context.res.headers.append(key, value);
       }
     } else if (status === 200) {
-      const response = typeof data === 'string' ? this.sendText(data) : this.sendJson(data);
-
-      if (this._headersStaged) {
-        this._sentResponse = response;
-      }
-
-      return response;
+      return typeof data === 'string' ? this.sendText(data) : this.sendJson(data);
     }
 
-    const response =
-      typeof data === 'string'
-        ? context.text(data, status as ContentfulStatusCode)
-        : context.body(JSON.stringify(data) ?? null, status as ContentfulStatusCode, {
-            'Content-Type': APPLICATION_JSON,
-            ...headers,
-          });
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
+    if (typeof data === 'string') {
+      return context.text(data, status as ContentfulStatusCode);
     }
 
-    return response;
+    return context.body(JSON.stringify(data) ?? null, status as ContentfulStatusCode, {
+      'Content-Type': APPLICATION_JSON,
+      ...headers,
+    });
   }
 
   private sendText(data: string): Response {
@@ -526,7 +511,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   public setResponseHeader(key: string, value: string): void {
     this._pristine = false;
     this._headersStaged = true;
-    this._context.header(key, value);
+    this._context.res.headers.set(key, value);
   }
 
   /**
@@ -535,18 +520,12 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   public appendResponseHeader(key: string, value: string): void {
     this._pristine = false;
     this._headersStaged = true;
-    this._context.header(key, value, APPEND_HEADER_OPTIONS);
+    this._context.res.headers.append(key, value);
   }
 
   public redirect(url: string) {
     this._pristine = false;
-    const response = this._context.redirect(url);
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
-    }
-
-    return response;
+    return this._context.redirect(url);
   }
 
   public getValue<K extends keyof AsenaVariables>(key: K): AsenaVariables[K];
@@ -576,26 +555,14 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
       typeof statusOrOptions === 'number' ? { status: statusOrOptions } : statusOrOptions || {};
 
     if (typeof data === 'string') {
-      const response = this._context.html(data, status as ContentfulStatusCode, headers);
-
-      if (this._headersStaged) {
-        this._sentResponse = response;
-      }
-
-      return response;
+      return this._context.html(data, status as ContentfulStatusCode, headers);
     }
 
     Object.entries(headers).forEach(([key, value]) => {
       this._context.res.headers.append(key, value);
     });
 
-    const response = this._context.html(data, status as ContentfulStatusCode, headers);
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
-    }
-
-    return response;
+    return this._context.html(data, status as ContentfulStatusCode, headers);
   }
 
   public stream(
@@ -603,7 +570,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
     onError?: (error: Error, stream: AsenaStreamWriter) => Promise<void>,
   ): Response {
     this._pristine = false;
-    const response = honoStream(
+    return honoStream(
       this._context,
       async (honoStream) => {
         await cb(this.wrapStreamingApi(honoStream));
@@ -614,12 +581,6 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
           }
         : undefined,
     );
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
-    }
-
-    return response;
   }
 
   public streamSSE(
@@ -628,7 +589,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
   ): Response {
     this._pristine = false;
     // Hono's helper writes its own `event: error` frame after onError, so the callback runs here instead.
-    const response = honoStreamSSE(this._context, async (honoStream) => {
+    return honoStreamSSE(this._context, async (honoStream) => {
       const writer = this.wrapSSEStreamingApi(honoStream);
 
       try {
@@ -641,12 +602,6 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
         await onError(error, writer);
       }
     });
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
-    }
-
-    return response;
   }
 
   public streamText(
@@ -654,7 +609,7 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
     onError?: (error: Error, stream: AsenaStreamWriter) => Promise<void>,
   ): Response {
     this._pristine = false;
-    const response = honoStreamText(
+    return honoStreamText(
       this._context,
       async (honoStream) => {
         await cb(this.wrapStreamingApi(honoStream));
@@ -665,12 +620,6 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
           }
         : undefined,
     );
-
-    if (this._headersStaged) {
-      this._sentResponse = response;
-    }
-
-    return response;
   }
 
   private wrapStreamingApi(honoStream: StreamingApi): AsenaStreamWriter {
@@ -736,6 +685,5 @@ export class HonoContextWrapper<I extends InputMap = Record<never, never>> imple
     this._url = undefined;
     this._pristine = false;
     this._headersStaged = undefined;
-    this._sentResponse = undefined;
   }
 }
