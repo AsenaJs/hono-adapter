@@ -53,6 +53,8 @@ const INTERNAL_SERVER_ERROR_BODY = JSON.stringify({ error: 'Internal Server Erro
 const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
 const FORBIDDEN_INIT: ResponseInit = { status: 403 };
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
+const JSON_MEDIA_TYPE_RE = /^application\/([\w.-]+\+)?json$/i;
+const QUOTED_STR_RE = /"(?:[^"\\]|\\.)*"/g;
 
 const isThenable = (value: unknown): value is PromiseLike<unknown> =>
   typeof (value as { then?: unknown } | null | undefined)?.then === 'function';
@@ -1328,9 +1330,141 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     }
 
     if (!hook) {
-      return zValidator(key as keyof ValidationTargets, schema, undefined, {
-        validationFunction: async (target, value) => {
-          const result = await target.safeParseAsync(value);
+      const target = key as keyof ValidationTargets;
+
+      if (target === 'json') {
+        return async (c, next) => {
+          const contentType = c.req.raw.headers.get('content-type');
+          let value: unknown;
+
+          if (
+            contentType === 'application/json' ||
+            contentType === 'application/json; charset=utf-8' ||
+            contentType === 'application/json;charset=utf-8'
+          ) {
+            try {
+              value = await c.req.json();
+            } catch {
+              throw new HTTPException(400, { message: 'Malformed JSON in request body' });
+            }
+          } else {
+            if (contentType?.replace(QUOTED_STR_RE, '').includes(',')) {
+              throw new HTTPException(400, { message: 'Invalid Content-Type' });
+            }
+
+            const mediaType = contentType ? contentType.split(';')[0].trim().toLowerCase() : '';
+
+            if (!JSON_MEDIA_TYPE_RE.test(mediaType)) {
+              value = {};
+            } else {
+              try {
+                value = await c.req.json();
+              } catch {
+                throw new HTTPException(400, { message: 'Malformed JSON in request body' });
+              }
+            }
+          }
+
+          const result = await schema.safeParseAsync(value);
+
+          if (!result.success) {
+            this.handleValidationFailure(result.error, key);
+          }
+
+          c.req.addValidatedData('json', result.data);
+          const nextResult = next();
+
+          if (nextResult !== RESOLVED_VOID) {
+            await nextResult;
+          }
+        };
+      }
+
+      if (target === 'query') {
+        return async (c, next) => {
+          const queries = c.req.queries();
+          const value: Record<string, string | string[]> = {};
+
+          for (const k in queries) {
+            const v = queries[k];
+
+            if (v !== undefined) {
+              value[k] = v.length === 1 ? v[0] : v;
+            }
+          }
+
+          const result = await schema.safeParseAsync(value);
+
+          if (!result.success) {
+            this.handleValidationFailure(result.error, key);
+          }
+
+          c.req.addValidatedData('query', result.data);
+          const nextResult = next();
+
+          if (nextResult !== RESOLVED_VOID) {
+            await nextResult;
+          }
+        };
+      }
+
+      if (target === 'param') {
+        return async (c, next) => {
+          const result = await schema.safeParseAsync(c.req.param());
+
+          if (!result.success) {
+            this.handleValidationFailure(result.error, key);
+          }
+
+          c.req.addValidatedData('param', result.data);
+          const nextResult = next();
+
+          if (nextResult !== RESOLVED_VOID) {
+            await nextResult;
+          }
+        };
+      }
+
+      if (target === 'header') {
+        const shape =
+          '_def' in schema || '_zod' in schema
+            ? 'in' in schema
+              ? (schema as unknown as { in?: { shape?: Record<string, unknown> } }).in?.shape
+              : (schema as unknown as { shape?: Record<string, unknown> }).shape
+            : undefined;
+        const caseInsensitiveKeymap = shape
+          ? Object.fromEntries(Object.keys(shape).map((k) => [k.toLowerCase(), k]))
+          : undefined;
+
+        return async (c, next) => {
+          const rawHeaders = c.req.header();
+          let value: Record<string, string> = rawHeaders;
+
+          if (caseInsensitiveKeymap) {
+            value = {};
+            for (const k in rawHeaders) {
+              value[caseInsensitiveKeymap[k] || k] = rawHeaders[k];
+            }
+          }
+
+          const result = await schema.safeParseAsync(value);
+
+          if (!result.success) {
+            this.handleValidationFailure(result.error, key);
+          }
+
+          c.req.addValidatedData('header', result.data);
+          const nextResult = next();
+
+          if (nextResult !== RESOLVED_VOID) {
+            await nextResult;
+          }
+        };
+      }
+
+      return zValidator(target, schema, undefined, {
+        validationFunction: async (t, value) => {
+          const result = await t.safeParseAsync(value);
 
           return result.success ? result : this.handleValidationFailure(result.error, key);
         },
