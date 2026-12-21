@@ -1,6 +1,6 @@
 import type { Server } from 'bun';
 import type { Context, MiddlewareHandler, Next } from 'hono';
-import { HonoContextWrapper } from '../HonoContextWrapper';
+import { HonoContextWrapper, WRAPPER_SYMBOL } from '../HonoContextWrapper';
 import { createFactory } from 'hono/factory';
 import type { Context as HonoAdapterContext } from '../defaults';
 import type { BaseMiddleware } from '@asenajs/asena/adapter';
@@ -35,6 +35,8 @@ export const middlewareParser = (
         wrapper = new HonoContextWrapper(context, getServer?.());
         context.set('_asenaContextWrapper', wrapper);
       }
+
+      (context as unknown as Record<symbol, HonoContextWrapper>)[WRAPPER_SYMBOL] = wrapper;
 
       try {
         // Call middleware handler
