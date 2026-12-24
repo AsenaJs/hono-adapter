@@ -56,6 +56,9 @@ const INTERNAL_SERVER_ERROR_BODY = JSON.stringify({ error: 'Internal Server Erro
 const INTERNAL_SERVER_ERROR_INIT: ResponseInit = { status: 500, headers: JSON_HEADERS };
 const FORBIDDEN_INIT: ResponseInit = { status: 403 };
 const RESOLVED_VOID: Promise<void> = Promise.resolve();
+
+const byControllerName = ([a]: [string, unknown], [b]: [string, unknown]): number => (a < b ? -1 : 1);
+
 const PLAIN_JSON_TYPES = new Set([
   'application/json',
   'application/json; charset=utf-8',
@@ -1909,7 +1912,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
     const lines: string[] = [];
 
     // Sort controllers alphabetically for consistent output
-    const sortedControllers = Array.from(httpGroups.entries()).sort(([a], [b]) => a.localeCompare(b));
+    const sortedControllers = Array.from(httpGroups.entries()).sort(byControllerName);
 
     for (const [controllerName, group] of sortedControllers) {
       lines.push(`  ${blue(controllerName)} ${yellow(`(${group.basePath})`)}`);
@@ -1947,7 +1950,7 @@ export class HonoAdapter extends AsenaAdapter<HonoAdapterContext, ValidationSche
 
     // Add FrontendController groups
     const frontEndGroups = this.groupFrontEndRoutesByController();
-    const sortedFrontEnd = Array.from(frontEndGroups.entries()).sort(([a], [b]) => a.localeCompare(b));
+    const sortedFrontEnd = Array.from(frontEndGroups.entries()).sort(byControllerName);
 
     for (const [controllerName, group] of sortedFrontEnd) {
       lines.push(`  ${blue(controllerName)} ${yellow(`(${group.basePath})`)}`);
