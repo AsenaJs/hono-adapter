@@ -1,5 +1,11 @@
 # @asenajs/hono-adapter
 
+## 5.3.3
+
+### Patch Changes
+
+- d33af2b: The route log printed at startup orders controllers by name without `localeCompare`: upper case before lower case (`APIController` is now listed before `AccountController`), and letters outside ASCII after `z`. Only the order of the log lines changes.
+
 ## 5.3.2
 
 ### Patch Changes
